@@ -600,3 +600,12 @@ DO $$ BEGIN
     GRANT SELECT, INSERT, UPDATE, DELETE ON request_stances TO alex311_app;
   END IF;
 END $$;
+
+-- Linked apps (alex311.abuse.LINKED_CLIENTS). An app such as BumpyRide files
+-- through /submit/api on a signed-in person's behalf and names itself in the
+-- X-Client header. The header is recorded on every attempt, granted or not;
+-- the higher per-submitter volume limits apply only when an administrator has
+-- also granted that app to the account. Both columns are additive and safe to
+-- add before the code that uses them.
+ALTER TABLE submission_attempts ADD COLUMN IF NOT EXISTS client TEXT;
+ALTER TABLE portal_users ADD COLUMN IF NOT EXISTS linked_clients TEXT[] NOT NULL DEFAULT '{}';

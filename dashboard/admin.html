@@ -264,7 +264,7 @@
       <div class="table-wrap">
         <table>
           <thead><tr>
-            <th>Email</th><th>Role</th><th>Added</th><th>Last signed in</th><th></th>
+            <th>Email</th><th>Role</th><th>Linked apps</th><th>Added</th><th>Last signed in</th><th></th>
           </tr></thead>
           <tbody id="rows"></tbody>
         </table>
@@ -507,6 +507,13 @@ function renderUsers(users) {
       <td>${who}${self ? ' <span class="hint">(you)</span>' : ''}
           <div class="hint">${how}</div></td>
       <td><span class="pill ${off ? 'off' : u.role}">${off ? 'disabled' : esc(u.role)}</span></td>
+      <td>${LINKED_CLIENTS.map(c => {
+            const on = (u.linked_clients || []).includes(c);
+            return `<button class="${on ? 'primary' : ''}" data-client="${esc(c)}" data-on="${on}"
+                     data-id="${esc(u.user_id)}" aria-pressed="${on}"
+                     title="${on ? 'Reports this app sends get the higher volume limits. Click to take it back.'
+                                 : 'Grant: reports this app sends for this account get 20 a day and 100 a week.'}"
+                     >${esc(c)}${on ? ' ✓' : ''}</button>`; }).join(' ')}</td>
       <td class="num">${day(u.created_at)}</td>
       <td class="num">${day(u.last_login_at)}</td>
       <td class="actions">
@@ -517,7 +524,19 @@ function renderUsers(users) {
   }).join('');
 }
 
+// apps that file on a person's behalf (alex311.abuse.LINKED_CLIENTS)
+const LINKED_CLIENTS = ['BumpyRide-iOS'];
 $('rows').addEventListener('click', async e => {
+  const g = e.target.closest('button[data-client]');
+  if (g) {
+    $('error').hidden = true;
+    try {
+      await api(`/users/${g.dataset.id}/linked-clients`, {method: 'POST',
+        body: JSON.stringify({client: g.dataset.client, granted: g.dataset.on !== 'true'})});
+      await load();
+    } catch (err) { fail(err); }
+    return;
+  }
   const b = e.target.closest('button[data-act]');
   if (!b) return;
   $('error').hidden = true; $('created').hidden = true;
