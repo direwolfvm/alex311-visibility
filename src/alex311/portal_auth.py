@@ -112,8 +112,33 @@ def set_role(conn, user_id: str, role: str) -> None:
 def list_users(conn) -> list[dict]:
     return conn.execute(
         """SELECT user_id, email, role, created_at, created_by, last_login_at, disabled_at,
-                  firebase_uid IS NOT NULL AS firebase_linked, policy_version, display_name
+                  firebase_uid IS NOT NULL AS firebase_linked, policy_version, display_name,
+                  linked_clients
              FROM portal_users ORDER BY created_at""").fetchall()
+
+
+def set_linked_client(conn, user_id: str, client: str, granted: bool) -> bool:
+    """Grant (or take back) a linked app for an account. Returns False when
+    there is no such account. Only apps in abuse.LINKED_CLIENTS can be granted."""
+    from .abuse import LINKED_CLIENTS
+    if client not in LINKED_CLIENTS:
+        raise ValueError(f"client must be one of {sorted(LINKED_CLIENTS)}")
+    sql = ("UPDATE portal_users SET linked_clients = array_append(array_remove(linked_clients, %s), %s) "
+           "WHERE user_id = %s" if granted else
+           "UPDATE portal_users SET linked_clients = array_remove(linked_clients, %s) WHERE user_id = %s")
+    args = (client, client, user_id) if granted else (client, user_id)
+    n = conn.execute(sql, args).rowcount
+    conn.commit()
+    return n > 0
+
+
+def has_linked_client(conn, user_id: str | None, client: str | None) -> bool:
+    """Whether this account was granted this app."""
+    if not user_id or not client:
+        return False
+    row = conn.execute("SELECT %s = ANY(linked_clients) AS ok FROM portal_users WHERE user_id = %s",
+                       (client, user_id)).fetchone()
+    return bool(row and row["ok"])
 
 
 def count_admins(conn, *, excluding: str | None = None) -> int:
@@ -248,6 +273,11 @@ def main(argv: list[str] | None = None) -> int:
     add.add_argument("--role", default="user", choices=ROLES)
 
     sub.add_parser("list", help="list users")
+
+    link = sub.add_parser("link", help="grant (or with --off, take back) a linked app for an account")
+    link.add_argument("--user", required=True, help="the account's user_id, or its email")
+    link.add_argument("--client", required=True, help="e.g. BumpyRide-iOS")
+    link.add_argument("--off", action="store_true")
     a = p.parse_args(argv)
 
     conn = db.connect()
@@ -255,7 +285,18 @@ def main(argv: list[str] | None = None) -> int:
         for u in list_users(conn):
             state = "disabled" if u["disabled_at"] else "active"
             seen = u["last_login_at"].strftime("%Y-%m-%d") if u["last_login_at"] else "never"
-            print(f"  {u['email']:34} {u['role']:6} {state:9} last login {seen}")
+            apps = ",".join(u["linked_clients"] or []) or "-"
+            print(f"  {u['email'] or u['user_id']:34} {u['role']:6} {state:9} last login {seen}  apps {apps}")
+        return 0
+
+    if a.cmd == "link":
+        row = conn.execute("SELECT user_id FROM portal_users WHERE user_id = %s OR email = %s",
+                           (a.user, normalize_email(a.user) if "@" in a.user else a.user)).fetchone()
+        if row is None:
+            print(f"no account {a.user!r}")
+            return 1
+        set_linked_client(conn, row["user_id"], a.client, not a.off)
+        print(f"{'took back' if a.off else 'granted'} {a.client} for {row['user_id']}")
         return 0
 
     if a.cmd == "seed":

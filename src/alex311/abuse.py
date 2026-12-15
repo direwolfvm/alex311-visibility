@@ -167,6 +167,12 @@ class Policy:
     """
     submitter_per_day: int = 5
     submitter_per_week: int = 15
+    #: ...and for a report sent through a linked app (BumpyRide logs several in
+    #: one commute) by an account an administrator granted that app. Only these
+    #: two volume limits change; every per-address rule and the repeat rule
+    #: apply exactly as they do to everyone else.
+    linked_app_per_day: int = 20
+    linked_app_per_week: int = 100
     submitter_address_per_week: int = 3
     #: a second request for the same address and category inside this window
     #: is a duplicate unless the first one is already closed
@@ -198,6 +204,12 @@ DEFAULT_POLICY = Policy()
 #: repeat reports are normal. Telling a resident "this is already reported,
 #: want to add to it?" is a dedupe prompt; sending them to a moderator is not.
 ALLOW, NOTICE, REVIEW, BLOCK = "allow", "notice", "review", "block"
+
+#: Apps that file through /submit/api on a signed-in person's behalf and say so
+#: in the X-Client header. A header anyone can send, so naming one here grants
+#: nothing by itself: the higher volume limits also need the account to have
+#: been granted that app by an administrator (portal_users.linked_clients).
+LINKED_CLIENTS = frozenset({"BumpyRide-iOS"})
 _RANK = {ALLOW: 0, NOTICE: 1, REVIEW: 2, BLOCK: 3}
 
 
@@ -269,8 +281,13 @@ def _diversity(events: Sequence[Event]) -> float:
 
 def evaluate(proposed: Event, history: Sequence[Event], *,
              policy: Policy = DEFAULT_POLICY, now: datetime | None = None,
-             honeypot_filled: bool = False) -> Decision:
-    """Decide what to do with one proposed submission."""
+             honeypot_filled: bool = False, linked: bool = False) -> Decision:
+    """Decide what to do with one proposed submission.
+
+    `linked` is True for a report sent through a linked app by an account
+    granted that app; it raises the per-submitter daily and weekly volume
+    limits and nothing else.
+    """
     now = now or proposed.at
     findings: list[Finding] = []
     key = proposed.key
@@ -286,16 +303,18 @@ def evaluate(proposed: Event, history: Sequence[Event], *,
 
     # --- volume, per submitter -------------------------------------------
     if proposed.submitter_id:
+        per_day = policy.linked_app_per_day if linked else policy.submitter_per_day
+        per_week = policy.linked_app_per_week if linked else policy.submitter_per_week
         today = len(_within(mine, now, 1))
-        if today >= policy.submitter_per_day:
+        if today >= per_day:
             findings.append(Finding("submitter_daily", REVIEW,
                 f"You have submitted {today} requests today "
-                f"(limit {policy.submitter_per_day}).", {"count": today}))
+                f"(limit {per_day}).", {"count": today, "limit": per_day, "linked": linked}))
         week = len(_within(mine, now, 7))
-        if week >= policy.submitter_per_week:
+        if week >= per_week:
             findings.append(Finding("submitter_weekly", REVIEW,
                 f"You have submitted {week} requests this week "
-                f"(limit {policy.submitter_per_week}).", {"count": week}))
+                f"(limit {per_week}).", {"count": week, "limit": per_week, "linked": linked}))
 
         mine_here = [e for e in _within(mine, now, 7) if e.key == key]
         if len(mine_here) >= policy.submitter_address_per_week:
@@ -384,4 +403,4 @@ __all__ = ["Policy", "DEFAULT_POLICY", "Event", "Finding", "Decision", "evaluate
            "normalize_address", "normalize_text", "sql_prefix", "sql_prefixes",
            "SQL_ADDRESS_EXPR",
            "similarity", "summarize",
-           "ALLOW", "NOTICE", "REVIEW", "BLOCK", "replace"]
+           "ALLOW", "NOTICE", "REVIEW", "BLOCK", "LINKED_CLIENTS", "replace"]

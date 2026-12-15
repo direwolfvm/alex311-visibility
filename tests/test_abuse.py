@@ -220,3 +220,89 @@ def test_both_spellings_are_offered_so_neither_side_has_to_guess():
     # nothing directional means nothing to try twice
     assert sql_prefixes("400 King Street") == ["400 KING"]
     assert sql_prefixes("") == []
+
+
+# ------------------------------------------------------------ linked apps
+# A report sent through a linked app (BumpyRide) by an account granted that
+# app gets higher per-submitter volume limits. Nothing else may move: the
+# address rules and the repeat rule are the load-bearing ones.
+
+def spread(n, *, day_spacing_minutes=10, days_back=0):
+    """n of one submitter's own reports, each at a different address and type."""
+    return [ev(minutes=-day_spacing_minutes * (i + 1), days=-days_back, address=f"{i + 1}0 KING ST",
+               category=f"C{i}", submitter="u1", text=f"bump number {i}") for i in range(n)]
+
+
+def rules(d):
+    return {f.rule for f in d.findings}
+
+
+def fresh(**kw):
+    return ev(address="999 KING ST", category="Cx", submitter="u1", text="a new bump", **kw)
+
+
+def test_default_volume_limits_are_unchanged():
+    assert (DEFAULT_POLICY.submitter_per_day, DEFAULT_POLICY.submitter_per_week) == (5, 15)
+    assert "submitter_daily" not in rules(evaluate(fresh(), spread(4)))
+    held = evaluate(fresh(), spread(5))
+    assert "submitter_daily" in rules(held) and held.outcome == REVIEW
+    week = [e for d in range(1, 8) for e in [ev(days=-d + 0.5, address=f"{d}{i} QUEEN ST", category=f"W{d}{i}",
+                                                 submitter="u1", text=f"w {d} {i}") for i in range(3)]]
+    assert len(week) >= 15
+    assert "submitter_weekly" not in rules(evaluate(fresh(), week[:14]))
+    assert "submitter_weekly" in rules(evaluate(fresh(), week[:15]))
+
+
+def test_linked_accounts_get_twenty_a_day():
+    assert DEFAULT_POLICY.linked_app_per_day == 20
+    assert "submitter_daily" not in rules(evaluate(fresh(), spread(19), linked=True))
+    held = evaluate(fresh(), spread(20), linked=True)
+    f = next(f for f in held.findings if f.rule == "submitter_daily")
+    assert f.detail == {"count": 20, "limit": 20, "linked": True} and "(limit 20)" in f.message
+    # the same nineteen, without the grant, are held at the default limit
+    assert "submitter_daily" in rules(evaluate(fresh(), spread(19)))
+
+
+def test_linked_accounts_get_a_hundred_a_week():
+    assert DEFAULT_POLICY.linked_app_per_week == 100
+    # 99 earlier this week, spread over six days so no single day passes twenty
+    week = [ev(days=-d, minutes=-(i + 1), address=f"{d}{i:02d} DUKE ST", category=f"D{d}{i}",
+               submitter="u1", text=f"d {d} {i}") for d in range(1, 7) for i in range(17)][:99]
+    assert len(week) == 99
+    assert "submitter_weekly" not in rules(evaluate(fresh(), week, linked=True))
+    more = week + [ev(days=-1, minutes=-30, address="1 DUKE ST", category="Dz", submitter="u1", text="z")]
+    assert "submitter_weekly" in rules(evaluate(fresh(), more, linked=True))
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_the_address_rules_are_the_same_for_linked_accounts(linked):
+    # three requests at this address today, from anyone
+    day = evaluate(ev(submitter="u1", text="x"), [ev(minutes=-30 * i, text=f"t{i}") for i in range(1, 4)],
+                   linked=linked)
+    assert "address_daily" in rules(day)
+    # eight this week
+    week = evaluate(ev(submitter="u1", text="x"), [ev(days=-i * 0.8, category=f"C{i}", text=f"t{i}")
+                                                   for i in range(1, 9)], linked=linked)
+    assert "address_weekly" in rules(week)
+    # five near-identical in a week at one address
+    burst = evaluate(ev(submitter="u2", text="loud trucks at all hours"),
+                     [ev(days=-i, text="loud trucks at all hours") for i in range(1, 5)], linked=linked)
+    assert "address_burst_low_diversity" in rules(burst)
+    # the same submitter, three times at one address this week
+    mine_here = evaluate(ev(submitter="u1", category="Cx", text="x"),
+                         [ev(days=-i, submitter="u1", category=f"C{i}", text=f"t{i}") for i in range(1, 4)],
+                         linked=linked)
+    assert {"submitter_address_weekly", "targeting_concentration"} <= rules(mine_here)
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_the_repeat_rule_is_the_same_for_linked_accounts(linked):
+    d = evaluate(ev(submitter="u1"), [ev(days=-2)], linked=linked)
+    assert "open_duplicate" in rules(d) and d.outcome == NOTICE
+    closed = evaluate(ev(submitter="u1"), [ev(days=-2, closed=T0 - timedelta(days=1))], linked=linked)
+    assert "open_duplicate" not in rules(closed)
+
+
+def test_only_the_named_apps_can_be_linked():
+    from alex311.abuse import LINKED_CLIENTS
+    assert LINKED_CLIENTS == frozenset({"BumpyRide-iOS"})

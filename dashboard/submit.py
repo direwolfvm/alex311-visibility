@@ -209,6 +209,19 @@ def _identify(request: Request, pool_getter,
     raise Unauthenticated()
 
 
+class LinkedClientBody(BaseModel):
+    client: str
+    granted: bool = True
+
+
+def client_of(request: Request) -> str | None:
+    """The X-Client header as sent, made safe to store: printable ASCII,
+    trimmed, at most 64 characters; None when absent or empty."""
+    raw = request.headers.get("x-client") or ""
+    clean = "".join(ch for ch in raw if 32 <= ord(ch) < 127).strip()[:64]
+    return clean or None
+
+
 class StanceBody(BaseModel):
     stance: str | None = None
 
@@ -878,6 +891,19 @@ h1{{font-size:20px;margin:0 0 10px}}a{{color:#1d4ed8}}</style></head>
             pa.set_disabled(conn, user_id, True)
         return {"user_id": user_id, "disabled": True}
 
+    @router.post("/api/users/{user_id}/linked-clients")
+    def users_linked_client(user_id: str, body: LinkedClientBody, actor: str = Depends(admin_only)):
+        """Grant or take back a linked app (e.g. BumpyRide-iOS) for an account:
+        reports that app sends for it get the higher volume limits."""
+        with pool_getter().connection() as conn:
+            try:
+                found = pa.set_linked_client(conn, user_id, body.client, body.granted)
+            except ValueError as e:
+                raise HTTPException(400, str(e))
+        if not found:
+            raise HTTPException(404, "no such account")
+        return {"user_id": user_id, "client": body.client, "granted": body.granted}
+
     @router.post("/api/users/{user_id}/enable")
     def users_enable(user_id: str, actor: str = Depends(admin_only)):
         with pool_getter().connection() as conn:
@@ -1023,6 +1049,14 @@ h1{{font-size:20px;margin:0 0 10px}}a{{color:#1d4ed8}}</style></head>
             if (n := R.too_long(v)) is not None:
                 raise HTTPException(422, f"Answer {k}: " + R.length_message(n))
         submitter_id = _submitter(request)
+        client = client_of(request)
+        # The higher volume limits need both: a request that names a linked app,
+        # and an account an administrator granted that app. The header alone is
+        # anyone's to send.
+        linked = False
+        if submitter_id and client in abuse.LINKED_CLIENTS:
+            with pool_getter().connection() as conn:
+                linked = pa.has_linked_client(conn, submitter_id, client)
         key = abuse.normalize_address(body.address)
         proposed = abuse.Event(
             at=datetime.now(timezone.utc), address=body.address or "",
@@ -1045,7 +1079,7 @@ h1{{font-size:20px;margin:0 0 10px}}a{{color:#1d4ed8}}</style></head>
                     submitter_id=r["submitter_id"], description=r["description"] or "",
                     closed_at=r["closed_at"], source=r["source"]))
 
-        decision = abuse.evaluate(proposed, history,
+        decision = abuse.evaluate(proposed, history, linked=linked,
                                   honeypot_filled=bool(body.website.strip()))
 
         findings = [{"rule": f.rule, "outcome": f.outcome, "message": f.message,
@@ -1059,14 +1093,16 @@ h1{{font-size:20px;margin:0 0 10px}}a{{color:#1d4ed8}}</style></head>
                 cooldown_until=decision.cooldown_until,
                 city_address=(body.city_address or "").strip() or None,
                 # which form this report was written against, for reading it later
-                registry_version=R.registry_version())
+                registry_version=R.registry_version(),
+                client=client)
 
         return {"attempt_id": attempt_id, "outcome": decision.outcome,
                 "may_proceed": decision.allowed, "findings": findings,
                 "summary": abuse.summarize(decision),
                 "cooldown_until": decision.cooldown_until,
                 "history_considered": len(history),
-                "identity_enforced": submitter_id is not None}
+                "identity_enforced": submitter_id is not None,
+                "linked_app": linked}
 
     # ------------------------------------------------------------- photos
     # Up to three photos on a request being prepared. The body is the file
